@@ -1,0 +1,298 @@
+---
+title: ''
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### **A Look at Rolling Season Trends for Fielding Independent Pitching**
+
+Samantha Nadler
+
+This project comes as a natural progression from my CSC 108 project “Modeling MLB Pitcher Stamina using Game-Level Stuff Data.” In this project, I concluded that a way to improve the overall “effectiveness” of a pitcher’s start (and to maximize his pitch total) is to maximize the number of batters faced and minimize any basepath traffic. Obviously, sometimes a pitcher cannot control certain types of plays (e.g. hits other than home runs, outs made by the fielders, etc.), but a pitcher can remain “effective” if he lowers his **fielding independent pitching (FIP)**.
+
+A pitcher aims to have as low of a FIP metric as possible. Home runs severely hurt FIP while walks and hit-by-pitches moderately increase a pitcher’s FIP. Strikeouts are the ideal outcome of an at-bat for a pitcher, and a pitcher who strikes more batters out lowers his FIP closer to the league-wide average. A constant is added to the FIP calculation to scale values based on the league-wide earned run average.
+
+This project aims to see if a pitcher's rolling FIP from the last several batters faced is random; rather, this project aims to see if there is stationarity in the calculation of FIP based on rolling averages. A time series analysis will be conducted on 2026 Statcast pitcher data using `baseballr` as my data source, focusing on the 46 qualified pitchers from the 2026 MLB season. These are pitchers who had at least 162.0 innings pitched over the course of the 162-game season. I plan to see if there is any stationarity within the moving-average model by performing hypothesis testing and visualizing two trends: the moving-average trends, and the actual trends, to see if there truly is stationarity within the data.
+
+```{r}
+library(baseballr)
+library(tidyverse)
+library(patchwork)
+library(glue)
+library(slider)
+library(tseries)
+library(forecast)
+```
+
+**Data Wrangling**
+
+This project utilizes **Statcast** data from the 2026 MLB season with a special interest in the 46 qualified pitchers from the season (i.e. those who pitched at least 162.0 innings over the course of the season). The functions below use various Statcast databases to build the DataFrame used in this project and engineer features pertaining to the calculation of a pitcher's FIP over the course of the season. This notebook considers Nolan McLean's statistics from the 2026 season.
+
+```{r}
+# Build base DataFrame using Statcast metadata
+
+build_df <- function(last_nm, first_nm, season) {
+  id = playerid_lookup(last_nm, first_nm) %>%
+    pull(mlbam_id)
+  
+  start_dt <- paste0(season, "-03-01")
+  end_dt <- paste0(season, "-11-01")
+  
+  df <- statcast_search_pitchers(start_date = start_dt, end_date = end_dt, pitcherid = id)
+  
+  df <- df %>%
+    slice(n():1) %>%
+    mutate(index = row_number())
+  
+  return(df)
+}
+
+df <- build_df('McLean', 'Nolan', 2026)
+```
+
+```{r}
+# Generate base FIP calculations
+
+fip_const <- 3.10  # Historic FIP constant for 2026 MLB season
+
+df_events <- df %>%
+  filter(!is.na(events)) %>%
+  arrange(game_date, game_pk, at_bat_number) %>%
+  mutate(
+    pa_num = row_number(),
+    is_strikeout = if_else(events == "strikeout", 1, 0),
+    is_hit_by_pitch = if_else(events == "hit_by_pitch", 1, 0),
+    is_walk = if_else(events == "walk", 1, 0),
+    is_home_run = if_else(events == "home_run", 1, 0),
+    outs_pa = case_when(
+      events %in% c("strikeout", "strikeout_double_play", "field_out",
+                    "force_out", "sac_fly", "sac_bunt", "fielders_choice_out") ~ 1,
+      events %in% c("grounded_into_double_play", "double_play", "sac_fly_double_play") ~ 2,
+      events == "triple_play" ~ 3,
+      TRUE ~ 0
+    ),
+    
+    strikeout_sum = cumsum(is_strikeout),
+    hit_by_pitch_sum = cumsum(is_hit_by_pitch),
+    walk_sum = cumsum(is_walk),
+    home_run_sum = cumsum(is_home_run),
+    ip_cum = cumsum(outs_pa) / 3,
+    fip_cum = if_else(
+      ip_cum > 0,
+      ((13 * home_run_sum + 3 * (hit_by_pitch_sum + walk_sum) - 2 * strikeout_sum) / ip_cum) + fip_const,
+      NA_real_
+    )
+  )
+```
+
+**Data Exploration**
+
+From here, several plots are generated that keep track of McLean's running totals of strikeouts, hit-by-pitches, walks, and home runs allowed. It is important to note that of the four true at-bat outcomes, strikeouts occur most commonly for McLean while home runs and hit-by-pitches come more scarcely. Additionally, a time-series chart of McLean's FIP with updates after each at-bat has been generated; since McLean walked both of his first two batters, the graph starts with a higher FIP but levels out as the season progresses.
+
+```{r}
+# Plot cumulative counts of strikeouts, hit-by-pitches, walks, and home runs allowed by a pitcher
+
+p1 <- ggplot(df_events, aes(x = index, y = strikeout_sum)) +
+  geom_line(color = "#1f77b4", linewidth = 1.2) +
+  labs(title = "Cumulative Strikeouts", y = "Total Count", x = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+p2 <- ggplot(df_events, aes(x = index, y = hit_by_pitch_sum)) +
+  geom_line(color = "#ff7f0e", linewidth = 1.2) +
+  labs(title = "Cumulative Hit by Pitches", y = NULL, x = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+p3 <- ggplot(df_events, aes(x = index, y = walk_sum)) +
+  geom_line(color = "#2ca02c", linewidth = 1.2) +
+  labs(title = "Cumulative Walks", y = "Total Count", x = "Batters Faced") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+p4 <- ggplot(df_events, aes(x = index, y = home_run_sum)) +
+  geom_line(color = "#d62728", linewidth = 1.2) +
+  labs(title = "Cumulative Home Runs", y = NULL, x = "Batters Faced") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+combined_plot <- (p1 + p2) / (p3 + p4) +
+  plot_annotation(
+    title = glue("Running Counts for FIP Events for {df_events$player_name[1]}"),
+    theme = theme(plot.title = element_text(size = 16, face = "bold", hjust = 0.5))
+  )
+
+combined_plot
+```
+```{r}
+pfip <- ggplot(df_events, aes(x = index, y = fip_cum)) +
+  geom_line(color = "#5f5f5f", linewidth = 1.2) +
+  labs(title = glue("In-Season FIP Changes for {df_events$player_name[1]}"), y = "FIP", x = "Batters Faced") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+pfip
+```
+
+To test for stationarity in the FIP chart, two complementary hypothesis tests are used. Consider overlapping the data so that McLean's current performance is dictated by his behavior towards the last 75 batters he faced.
+
+- **Augmented Dickey-Fuller:** $H_0$: A time series contains a unit root and is therefore non-stationary.
+- **Kwiatkowski-Phillips-Schmidt-Shin:** $H_0$: A time series exhibits level stationarity.
+
+From the two tests, it is clear that McLean's rolling FIP is non-stationary; its mean changes over time. Later in this notebook, other rolling windows will be considered, but it is worth noting that smaller rolling windows exhibit smaller, more immediate changes in a pitcher's FIP while larger rolling windows show a more macro look at a pitcher's overall season trends.
+
+```{r}
+# Generate the rolling data and features used to calculate FIP (starting with 75-batter window)
+
+df_rolling <- df_events %>%
+     arrange(game_date, game_pk, at_bat_number) %>%
+     mutate(
+         pa_num = row_number(),
+         outs_pa = case_when(
+             events %in% c("strikeout", "strikeout_double_play", "field_out",
+                           "force_out", "sac_fly", "sac_bunt", "fielders_choice_out") ~ 1,
+             events %in% c("grounded_into_double_play", "double_play", "sac_fly_double_play") ~ 2,
+             events == "triple_play" ~ 3,
+             TRUE ~ 0
+         ),
+         hr_75 = slide_dbl(is_home_run, sum, .before = 74, .complete = TRUE),
+         bb_75 = slide_dbl(is_walk, sum, .before = 74, .complete = TRUE),
+         hbp_75 = slide_dbl(is_hit_by_pitch, sum, .before = 74, .complete = TRUE),
+         so_75 = slide_dbl(is_strikeout, sum, .before = 74, .complete = TRUE),
+         ip_75 = slide_dbl(outs_pa, sum, .before = 74, .complete = TRUE) / 3,
+         fip_75 = if_else(
+             !is.na(ip_75) & ip_75 > 0,
+             ((13 * hr_75 + 3 * (bb_75 + hbp_75) - 2 * so_75) / ip_75) + fip_const,
+             NA_real_
+         )
+     ) %>%
+     filter(!is.na(fip_75))
+ 
+# Run complementary stationary tests on the 75-batter window
+
+adf.test(df_rolling$fip_75)
+kpss.test(df_rolling$fip_75, null = "Level")
+```
+
+```{r}
+# Generate rolling-window FIP for four windows (i.e. last 50, 75, 100 and 150 batters faced)
+
+make_rolling_fip <- function(df_events, window_size, fip_const = 3.10) {
+  df_events %>%
+    arrange(game_date, game_pk, at_bat_number) %>%
+    mutate(
+      pa_num = row_number(),
+      outs_pa = case_when(
+        events %in% c("strikeout", "strikeout_double_play", "field_out",
+                      "force_out", "sac_fly", "sac_bunt", "fielders_choice_out") ~ 1,
+        events %in% c("grounded_into_double_play", "double_play", "sac_fly_double_play") ~ 2,
+        events == "triple_play" ~ 3,
+        TRUE ~ 0
+      ),
+      hr_w  = slide_dbl(is_home_run, sum, .before = window_size - 1, .complete = TRUE),
+      bb_w  = slide_dbl(is_walk, sum, .before = window_size - 1, .complete = TRUE),
+      hbp_w = slide_dbl(is_hit_by_pitch, sum, .before = window_size - 1, .complete = TRUE),
+      so_w  = slide_dbl(is_strikeout, sum, .before = window_size - 1, .complete = TRUE),
+      ip_w  = slide_dbl(outs_pa, sum, .before = window_size - 1, .complete = TRUE) / 3,
+      fip_roll = if_else(
+        !is.na(ip_w) & ip_w > 0,
+        ((13 * hr_w + 3 * (bb_w + hbp_w) - 2 * so_w) / ip_w) + fip_const,
+        NA_real_
+      ),
+      window = paste0(window_size, " BF")
+    ) %>%
+    filter(!is.na(fip_roll))
+}
+
+
+# Generate and plot rolling FIP across 50, 75, 100, and 150 batters faced
+
+windows <- c(50, 75, 100, 150)
+
+rolling_all <- map_dfr(windows, ~ make_rolling_fip(df_events, .x, fip_const = 3.10))
+
+ggplot(rolling_all, aes(x = pa_num, y = fip_roll, color = window)) +
+  geom_line(linewidth = 0.9, alpha = 0.85) +
+  geom_hline(yintercept = 3.61, color = "#5f5f5f") +   # McLean's ultimate FIP was 3.61 in 2026
+  labs(
+    title = glue("Rolling FIP Across Different Batter-Faced Windows for {df_events$player_name[1]}"),
+    x = "Cumulative Batters Faced",
+    y = "Rolling FIP",
+    color = "Window Size"
+  )
+```
+
+**Data Modeling** and **Model Evaluation**
+
+Seven time-series model architectures are considered to best fit the rolling-window FIP changes over the course of McLean's season. Several metrics are used to calculate the overall model performance; accompanying the $p$-values calculated through the ADF and KPSS tests include information criteria and the **Ljung-Box** test, whose null hypothesis is that the remaining data after autocorrelation is introduced is independently distributed.
+
+It seems as if setting the rolling window to a pitcher's last 100 batters faced minimizes the corrected **Akaike Information Criterion**, proving this window reduces unecessary model complexity while obtaining a good fit of the data. Overall, the integrated models (where $d\neq0$) outperform the four non-integrated models in each window. Later, it is found that for the 100-batter window, an ARI (2, 1) model actually fits the data the cleanest, producing normal residuals with mean zero.
+
+```{r}
+# Model comparison for seven time-series model architectures (p, d, q) on the four rolling windows
+
+candidate_orders <- list(
+  "AR(1) [1,0,0]"       = c(1, 0, 0),
+  "AR(2) [2,0,0]"       = c(2, 0, 0),
+  "ARMA(1,1) [1,0,1]"   = c(1, 0, 1),
+  "ARMA(2,1) [2,0,1]"   = c(2, 0, 1),
+  "ARI(1,1) [1,1,0]"    = c(1, 1, 0),
+  "IMA(1,1) [0,1,1]"    = c(0, 1, 1),
+  "ARIMA(1,1,1) [1,1,1]"= c(1, 1, 1)
+)
+
+model_comparison <- map_dfr(windows, function(w) {
+  y <- rolling_all %>% filter(window == paste0(w, " BF")) %>% pull(fip_roll)
+  
+  adf_p  <- suppressWarnings(adf.test(y)$p.value)
+  kpss_p <- suppressWarnings(kpss.test(y, null = "Level")$p.value)
+  
+  map_dfr(names(candidate_orders), function(mod_name) {
+    ord <- candidate_orders[[mod_name]]
+    fit <- tryCatch(Arima(y, order = ord), error = function(e) NULL)
+    if (is.null(fit)) return(NULL)
+    
+    lb_p <- Box.test(residuals(fit), lag = 10, type = "Ljung-Box", fitdf = sum(ord[c(1, 3)]))$p.value
+    
+    tibble(
+      window    = paste0(w, " BF"),
+      model     = mod_name,
+      adf_p     = round(adf_p, 4),
+      kpss_p    = round(kpss_p, 4),
+      AICc      = round(fit$aicc, 2),
+      BIC       = round(fit$bic, 2),
+      RMSE      = round(sqrt(mean(residuals(fit)^2)), 4),
+      ljung_p   = round(lb_p, 4)
+    )
+  })
+})
+
+# View top models ranked by lowest AICc within each window
+
+model_comparison %>%
+  group_by(window) %>%
+  arrange(AICc, .by_group = TRUE) %>%
+  print(n = 28)
+```
+
+```{r}
+# Automatically select the best-fit model for the 100-batter window and display residuals
+
+y_100 <- rolling_all %>% filter(window == "100 BF") %>% pull(fip_roll)
+best_100 <- auto.arima(y_100, stepwise = FALSE, approximation = FALSE)
+summary(best_100)
+checkresiduals(best_100)
+```
+
+**Discussion**
+
+These highly-technical statistical results translate nicely into baseball vernacular. Overall, this project aims to look at any underlying trends a pitcher may experience over the course of the season in regards to their FIP calculation.
+
+The first astute observation comes directly from the $p$-values obtained in the ADF and KPSS hypothesis tests: a pitcher's FIP drifts as the season progresses, and this is mainly fueled by inevitable and sometimes prolonged hot streaks and slumps over the course of the season. This is especially evident in the chart of McLean's FIP as the season progressed; when his FIP is first defined, it is skewed larger due to the fact that he gave up two consecutive walks in his first start of the season, but eventually seemingly leveled off later in the season.
+
+The second and third observation is a result of the chart of rolling windows of previously-faced batters, as well as the evaluation metrics calculated on the time series models on said rolling windows. These are the facts that a pitcher's recent previous outings can, but not always, forecast a pitcher's current outing, and that considering only a small amount of the most recent at-bat outcomes for a pitcher does not accurately reflect their behavior throughout the full season. When only a pitcher's last 50 batters faced are considered, this only accounts for a small portion of batters faced and is approximate to about two or three games in which a pitcher may appear. Conversely, when such a large rolling window is considered, this seemingly smooths the pitcher's underlying trends and may not factor in smaller nuances or quirks the pitcher may exhibit. By considering a pitcher's last 100 batters faced as the optimal rolling window, this is large enough that small nuances (i.e. streaks or slumps) are not in the main focus of the pitcher's trends but without giving too much of a macro view of their season performance.
+
+Finally, taken from the results of the best-fit time-series model on the 100-batter window, it becomes evident that the presented error seems random in nature. This directly connects to the fact that, even when fielding-independent pitching trends are accounted for, fielding-dependent plays (e.g. a base hit, a double play, a fielding error) still frequently occur during a game.
